@@ -1,0 +1,491 @@
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { accessSync, constants, existsSync, realpathSync } from "node:fs";
+import { lstat, readdir, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_TIMEOUT_MS = 1200;
+const STARTUP_PROBE_CONCURRENCY = 4;
+const STARTUP_SNAPSHOT_EXPR = makeStartupSnapshotExpression();
+
+const rawArgs = process.argv.slice(2);
+const launchCwd = process.cwd();
+
+main().catch((error) => {
+	console.error(`pi-nvim: ${error instanceof Error ? error.message : String(error)}`);
+	process.exit(1);
+});
+
+async function main() {
+	const { piArgs, explicitServer } = parseWrapperArgs(rawArgs);
+	const selected = await selectNvimServer({ explicitServer, launchCwd });
+
+	if (selected?.cwd && (await isDirectory(selected.cwd))) {
+		process.chdir(selected.cwd);
+		console.error(`pi-nvim: connected to ${basename(selected.cwd) || selected.cwd} (${selected.cwd})`);
+	} else if (selected?.cwd) {
+		console.error(`pi-nvim: selected Neovim cwd is not a directory, staying in ${launchCwd}: ${selected.cwd}`);
+	} else {
+		console.error("pi-nvim: no Neovim server selected; starting Pi in the terminal cwd");
+	}
+
+	const realPi = findRealPi();
+	const finalArgs = [
+		...autoExtensionArgs(),
+		"--nvim",
+		...(selected?.server ? ["--nvim-server", selected.server] : explicitServer ? ["--nvim-server", explicitServer] : []),
+		...piArgs,
+	];
+
+	const child = spawn(realPi, finalArgs, {
+		cwd: process.cwd(),
+		stdio: "inherit",
+		env: {
+			...process.env,
+			...(selected?.server ? { PI_NVIM_SERVER: selected.server } : {}),
+			...(selected?.cwd ? { PI_NVIM_CWD: process.cwd() } : {}),
+		},
+	});
+
+	child.on("error", (error) => {
+		console.error(`pi-nvim: failed to start ${realPi}: ${error.message}`);
+		process.exit(1);
+	});
+
+	child.on("exit", (code, signal) => {
+		if (signal) {
+			process.kill(process.pid, signal);
+			return;
+		}
+		process.exit(code ?? 1);
+	});
+}
+
+function parseWrapperArgs(args) {
+	const piArgs = [];
+	let explicitServer;
+
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index];
+
+		if (arg === "--nvim") {
+			continue;
+		}
+		if (arg === "--nvim-server") {
+			const value = args[index + 1];
+			if (!value || value.startsWith("-")) {
+				throw new Error("--nvim-server requires a value");
+			}
+			explicitServer = value;
+			index++;
+			continue;
+		}
+		if (arg.startsWith("--nvim-server=")) {
+			explicitServer = arg.slice("--nvim-server=".length);
+			continue;
+		}
+
+		piArgs.push(arg);
+	}
+
+	return { piArgs, explicitServer };
+}
+
+async function selectNvimServer({ explicitServer, launchCwd }) {
+	const fastCandidates = explicitServer
+		? [explicitServer]
+		: uniqueStrings([
+				process.env.NVIM,
+				process.env.NVIM_LISTEN_ADDRESS,
+				...(await listServersFromNvim()),
+			]);
+
+	let probeResults = fastCandidates.length > 0 ? await probeStartupSnapshots(fastCandidates) : [];
+	let snapshots = snapshotsFromProbeResults(probeResults);
+	let failures = failuresFromProbeResults(probeResults);
+
+	if (!explicitServer && snapshots.length === 0) {
+		const socketCandidates = uniqueStrings((await scanNvimSocketFiles()).filter((server) => !fastCandidates.includes(server)));
+		const socketResults = socketCandidates.length > 0 ? await probeStartupSnapshots(socketCandidates) : [];
+		probeResults = [...probeResults, ...socketResults];
+		snapshots = snapshotsFromProbeResults(probeResults);
+		failures = failuresFromProbeResults(probeResults);
+	}
+
+	if (snapshots.length === 0) {
+		if (explicitServer) {
+			console.error(`pi-nvim: ${explicitServer} did not respond; staying in ${launchCwd}`);
+		} else if (failures.length > 0) {
+			console.error(`pi-nvim: found Neovim candidates, but none responded; staying in ${launchCwd}`);
+		}
+		return explicitServer ? { server: explicitServer, cwd: undefined } : undefined;
+	}
+
+	if (explicitServer) {
+		return snapshots.find((snapshot) => snapshot.server === explicitServer) ?? snapshots[0];
+	}
+	if (snapshots.length === 1) {
+		return snapshots[0];
+	}
+	if (process.stdin.isTTY && process.stdout.isTTY) {
+		return promptForSnapshot(snapshots, launchCwd);
+	}
+
+	const selected = heuristicSnapshot(snapshots, launchCwd);
+	console.error(
+		`pi-nvim: found ${snapshots.length} Neovim instances in non-interactive mode; selected ${basename(selected.cwd) || selected.cwd}. Pass --nvim-server to choose explicitly.`,
+	);
+	return selected;
+}
+
+async function probeStartupSnapshots(candidates) {
+	return mapWithConcurrency(candidates, STARTUP_PROBE_CONCURRENCY, async (server) => {
+		try {
+			return { server, snapshot: await getStartupSnapshot(server) };
+		} catch (error) {
+			return { server, error: error instanceof Error ? error.message : String(error) };
+		}
+	});
+}
+
+function snapshotsFromProbeResults(results) {
+	return results.flatMap((result) => result.snapshot?.cwd ? [result.snapshot] : []);
+}
+
+function failuresFromProbeResults(results) {
+	return results.flatMap((result) => result.error ? [`${result.server}: ${result.error}`] : []);
+}
+
+async function listServersFromNvim() {
+	try {
+		const result = await runProcess(
+			"nvim",
+			[
+				"--headless",
+				"--clean",
+				"-n",
+				"+echo json_encode({'self': v:servername, 'servers': serverlist()})",
+				"+qa",
+			],
+			{ timeoutMs: DEFAULT_TIMEOUT_MS },
+		);
+		const parsed = parseFirstJsonObject(result.stdout + result.stderr);
+		if (!parsed?.servers || !Array.isArray(parsed.servers)) return [];
+		return parsed.servers.filter((server) => typeof server === "string" && server && server !== parsed.self);
+	} catch {
+		return [];
+	}
+}
+
+async function scanNvimSocketFiles() {
+	if (process.platform === "win32") return [];
+
+	const roots = uniqueExistingRealpaths([process.env.XDG_RUNTIME_DIR, process.env.TMPDIR, tmpdir(), "/tmp"]);
+	const sockets = [];
+	const seen = new Set();
+	const maxSockets = 3000;
+
+	const addSocket = (path) => {
+		if (seen.has(path)) return;
+		seen.add(path);
+		sockets.push(path);
+	};
+
+	const walk = async (dir, depth, inNvimishDir) => {
+		if (depth < 0 || sockets.length >= maxSockets) return;
+
+		let entries;
+		try {
+			entries = await readdir(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+
+		for (const entry of entries) {
+			if (sockets.length >= maxSockets) return;
+
+			const path = join(dir, entry.name);
+			const pathLower = path.toLowerCase();
+			const nameIsNvimish = entry.name.toLowerCase().includes("nvim");
+			const pathIsNvimish = inNvimishDir || nameIsNvimish || pathLower.includes("nvim");
+
+			if (entry.isSocket?.()) {
+				if (pathIsNvimish) addSocket(path);
+				continue;
+			}
+
+			if (!entry.isDirectory()) {
+				if (!pathIsNvimish) continue;
+				try {
+					if ((await lstat(path)).isSocket()) addSocket(path);
+				} catch {
+					// Ignore entries that disappeared or cannot be inspected.
+				}
+				continue;
+			}
+
+			if (depth === 0) continue;
+			if (pathIsNvimish) {
+				await walk(path, depth - 1, true);
+			}
+		}
+	};
+
+	for (const root of roots) {
+		await walk(root, 5, false);
+	}
+
+	return sockets;
+}
+
+async function getStartupSnapshot(server) {
+	const result = await runProcess("nvim", ["--server", server, "--remote-expr", STARTUP_SNAPSHOT_EXPR], {
+		timeoutMs: DEFAULT_TIMEOUT_MS,
+	});
+	if (result.code !== 0) {
+		throw new Error(result.stderr.trim() || result.stdout.trim() || `nvim exited with code ${result.code}`);
+	}
+
+	const json = result.stdout.trim() || result.stderr.trim();
+	if (!json) throw new Error("Neovim returned an empty startup snapshot");
+
+	const snapshot = JSON.parse(json);
+	return {
+		server,
+		cwd: typeof snapshot.cwd === "string" ? snapshot.cwd : "",
+		currentFile: typeof snapshot.currentFile === "string" ? snapshot.currentFile : "",
+		cursor: {
+			line: typeof snapshot.cursor?.line === "number" ? snapshot.cursor.line : 0,
+			column: typeof snapshot.cursor?.column === "number" ? snapshot.cursor.column : 0,
+		},
+	};
+}
+
+function makeStartupSnapshotExpression() {
+	const lua = String.raw`
+(function()
+  local api = vim.api
+  local fn = vim.fn
+  local cursor = api.nvim_win_get_cursor(0)
+  return fn.json_encode({
+    cwd = fn.getcwd(),
+    currentFile = api.nvim_buf_get_name(0),
+    cursor = { line = cursor[1], column = cursor[2] + 1 },
+  })
+end)()
+`;
+	return `luaeval(${vimSingleQuoted(lua)})`;
+}
+
+function promptForSnapshot(snapshots, launchCwd) {
+	return new Promise((resolveChoice) => {
+		const defaultSnapshot = heuristicSnapshot(snapshots, launchCwd);
+		const defaultIndex = Math.max(0, snapshots.indexOf(defaultSnapshot));
+		const labels = labelledDirNames(snapshots);
+		const labelWidth = Math.max(...labels.map((label) => label.length));
+
+		process.stdout.write("\nMultiple Neovim instances found.\n\n");
+		snapshots.forEach((snapshot, index) => {
+			const marker = index === defaultIndex ? "*" : " ";
+			const indexText = `${index + 1})`.padStart(String(snapshots.length).length + 1, " ");
+			process.stdout.write(`${marker} ${indexText} ${labels[index].padEnd(labelWidth)}  ${snapshot.cwd}  ${fileDisplay(snapshot)}\n`);
+		});
+		process.stdout.write("\n");
+
+		const rl = createInterface({ input: process.stdin, output: process.stdout });
+		const ask = () => {
+			rl.question(`Connect to Neovim instance [1-${snapshots.length}] (default ${defaultIndex + 1}): `, (answer) => {
+				const trimmed = answer.trim();
+				if (!trimmed) {
+					rl.close();
+					resolveChoice(defaultSnapshot);
+					return;
+				}
+				const index = Number.parseInt(trimmed, 10);
+				if (Number.isInteger(index) && index >= 1 && index <= snapshots.length) {
+					rl.close();
+					resolveChoice(snapshots[index - 1]);
+					return;
+				}
+				process.stdout.write(`Please enter a number from 1 to ${snapshots.length}.\n`);
+				ask();
+			});
+		};
+		ask();
+	});
+}
+
+function heuristicSnapshot(snapshots, cwd) {
+	return snapshots.find((snapshot) => snapshot.cwd === cwd) ??
+		snapshots.find((snapshot) => isInside(cwd, snapshot.currentFile)) ??
+		snapshots.find((snapshot) => isInside(snapshot.cwd, cwd)) ??
+		snapshots[0];
+}
+
+function labelledDirNames(snapshots) {
+	const counts = new Map();
+	for (const snapshot of snapshots) {
+		const name = basename(snapshot.cwd) || snapshot.cwd;
+		counts.set(name, (counts.get(name) ?? 0) + 1);
+	}
+	return snapshots.map((snapshot) => {
+		const name = basename(snapshot.cwd) || snapshot.cwd;
+		if ((counts.get(name) ?? 0) <= 1) return name;
+		const parent = basename(dirname(snapshot.cwd));
+		return parent ? `${parent}/${name}` : name;
+	});
+}
+
+function fileDisplay(snapshot) {
+	if (!snapshot.currentFile) return "[No Name]";
+	const rel = relative(snapshot.cwd, snapshot.currentFile);
+	const file = rel && !rel.startsWith("..") && !rel.startsWith("/") ? rel : snapshot.currentFile;
+	return snapshot.cursor.line > 0 ? `${file}:${snapshot.cursor.line}` : file;
+}
+
+function autoExtensionArgs() {
+	if (process.env.PI_NVIM_AUTO_EXTENSION === "0" || process.env.PI_NVIM_AUTO_EXTENSION === "false") {
+		return [];
+	}
+	const scriptPath = safeRealpath(fileURLToPath(import.meta.url));
+	const extensionPath = resolve(dirname(scriptPath), "..", "extensions", "nvim-aware-pi.ts");
+	return existsSync(extensionPath) ? ["-e", extensionPath] : [];
+}
+
+function findRealPi() {
+	if (process.env.PI_NVIM_REAL_PI) return process.env.PI_NVIM_REAL_PI;
+
+	const current = safeRealpath(process.argv[1]);
+	const names = process.platform === "win32" ? ["pi.cmd", "pi.exe", "pi"] : ["pi"];
+
+	for (const dir of (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":")) {
+		if (!dir) continue;
+		for (const name of names) {
+			const candidate = join(dir, name);
+			if (!isExecutable(candidate)) continue;
+			if (safeRealpath(candidate) === current) continue;
+			return candidate;
+		}
+	}
+
+	return "pi";
+}
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+	const results = new Array(items.length);
+	let nextIndex = 0;
+	const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+	await Promise.all(
+		Array.from({ length: workerCount }, async () => {
+			while (nextIndex < items.length) {
+				const index = nextIndex++;
+				results[index] = await mapper(items[index], index);
+			}
+		}),
+	);
+
+	return results;
+}
+
+function runProcess(command, args, options = {}) {
+	return new Promise((resolveProcess, reject) => {
+		const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+		const stdout = [];
+		const stderr = [];
+		let settled = false;
+		const timeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		const timer = timeout > 0
+			? setTimeout(() => {
+					if (settled) return;
+					settled = true;
+					child.kill("SIGTERM");
+					reject(new Error(`${command} timed out after ${timeout}ms`));
+				}, timeout)
+			: undefined;
+
+		child.stdout.on("data", (chunk) => stdout.push(chunk));
+		child.stderr.on("data", (chunk) => stderr.push(chunk));
+		child.on("error", (error) => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
+			reject(error);
+		});
+		child.on("close", (code) => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
+			resolveProcess({
+				stdout: Buffer.concat(stdout).toString("utf8"),
+				stderr: Buffer.concat(stderr).toString("utf8"),
+				code,
+			});
+		});
+	});
+}
+
+async function isDirectory(path) {
+	try {
+		return (await stat(path)).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+function isInside(parent, child) {
+	if (!parent || !child) return false;
+	const rel = relative(parent, child);
+	return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/"));
+}
+
+function uniqueStrings(values) {
+	return [...new Set(values.map((value) => value?.trim()).filter((value) => Boolean(value)))];
+}
+
+function uniqueExistingRealpaths(values) {
+	const roots = [];
+	const seen = new Set();
+	for (const value of uniqueStrings(values)) {
+		const real = safeRealpath(value);
+		if (seen.has(real)) continue;
+		seen.add(real);
+		roots.push(value);
+	}
+	return roots;
+}
+
+function vimSingleQuoted(value) {
+	return `'${value.replaceAll("'", "''")}'`;
+}
+
+function parseFirstJsonObject(text) {
+	const start = text.indexOf("{");
+	const end = text.lastIndexOf("}");
+	if (start === -1 || end === -1 || end <= start) return null;
+	try {
+		return JSON.parse(text.slice(start, end + 1));
+	} catch {
+		return null;
+	}
+}
+
+function isExecutable(path) {
+	try {
+		accessSync(path, constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function safeRealpath(path) {
+	try {
+		return realpathSync(path);
+	} catch {
+		return path;
+	}
+}

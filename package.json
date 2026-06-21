@@ -1,0 +1,15 @@
+{
+  "name": "nvim-aware-pi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightweight Pi extension that makes Pi aware of a running Neovim session.",
+  "keywords": ["pi-package", "pi", "neovim", "nvim"],
+  "license": "MIT",
+  "bin": {
+    "pi-nvim": "./bin/pi-nvim"
+  },
+  "pi": {
+    "extensions": ["./extensions/nvim-aware-pi.ts"]
+  },
+  "dependencies": {}
+}
